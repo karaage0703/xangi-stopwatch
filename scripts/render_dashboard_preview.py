@@ -35,8 +35,10 @@ struct String: std::string {
 template<class A,class B,class C> A constrain(A v,B low,C high){return std::max(A(low),std::min(A(high),v));}
 unsigned fakeNow=5000;unsigned millis(){return fakeNow;}
 constexpr int middle_center=0,top_left=1,top_right=2;
-constexpr unsigned TFT_WHITE=0xffff;
-namespace fonts { int lgfxJapanGothic_16=16,lgfxJapanGothic_20=20,lgfxJapanGothic_24=24,lgfxJapanGothic_40=40; }
+constexpr unsigned TFT_WHITE=0xffff,TFT_BLACK=0,TFT_CYAN=0x07ff,TFT_DARKGREY=0x7bef;
+namespace fonts { int lgfxJapanGothic_16=16,lgfxJapanGothic_20=20,lgfxJapanGothic_24=24,lgfxJapanGothic_28=28,lgfxJapanGothic_40=40; }
+#include "conversation_menu.h"
+#include "wifi_menu.h"
 String escape(String s){String out;for(char c:s){if(c=='&')out+="&amp;";else if(c=='<')out+="&lt;";else if(c=='>')out+="&gt;";else out+=c;}return out;}
 String color(unsigned c){std::ostringstream o;o<<"rgb("<<((c>>11)&31)*255/31<<","<<((c>>5)&63)*255/63<<","<<(c&31)*255/31<<")";return o.str();}
 struct Canvas {
@@ -45,6 +47,7 @@ struct Canvas {
  int textWidth(const String&s){float w=0;for(unsigned char c:s)if((c&0xc0)!=0x80)w+=c<128?font*0.55f:font;return int(w);}
  void fillRect(int x,int y,int w,int h,unsigned c){std::cout<<"<rect x='"<<x<<"' y='"<<y<<"' width='"<<w<<"' height='"<<h<<"' fill='"<<color(c)<<"'/>\n";}
  void fillRoundRect(int x,int y,int w,int h,int r,unsigned c){std::cout<<"<rect x='"<<x<<"' y='"<<y<<"' width='"<<w<<"' height='"<<h<<"' rx='"<<r<<"' fill='"<<color(c)<<"'/>\n";}
+ void drawRoundRect(int x,int y,int w,int h,int r,unsigned c){std::cout<<"<rect x='"<<x<<"' y='"<<y<<"' width='"<<w<<"' height='"<<h<<"' rx='"<<r<<"' fill='none' stroke='"<<color(c)<<"'/>\n";}
  void fillCircle(int x,int y,int r,unsigned c){std::cout<<"<circle cx='"<<x<<"' cy='"<<y<<"' r='"<<r<<"' fill='"<<color(c)<<"'/>\n";}
  void fillScreen(unsigned c){fillRect(0,0,466,466,c);}
  void drawFastVLine(int x,int y,int h,unsigned c){fillRect(x,y,1,h,c);}
@@ -76,9 +79,18 @@ int main(int argc,char**argv){
  t.name="明日の予定を整理";t.detail="次の入力を待っています";t.state="入力待ち";workingRows.push_back(t);
  workingTotal=3;runningTotal=1;
  std::cout<<"<svg xmlns='http://www.w3.org/2000/svg' width='466' height='466' viewBox='0 0 466 466'><defs><clipPath id='round'><circle cx='233' cy='233' r='233'/></clipPath></defs><g clip-path='url(#round)' font-family='Noto Sans CJK JP,sans-serif'>\n";
- if(argc>3)std::cout<<"<g transform='rotate(37 233 233)'>";
- drawDashboard();
- if(argc>3)std::cout<<"</g>";
+ bool rotated=dashboardView!=0&&argc>3;
+ if(rotated)std::cout<<"<g transform='rotate(37 233 233)'>";
+ if(dashboardView==0){
+   const String mode=argc>2?argv[2]:"";
+   drawConversationMenu(canvas,multipleUsage,mode!="disabled",mode!="missing"&&mode!="disabled",argc>2);
+ }
+ else if(dashboardView==3){
+   String ssids[]={"自宅 Wi-Fi","スマホのテザリング","Office Guest","予備 Wi-Fi","外出用アクセスポイント"};
+   drawWifiMenu(canvas,ssids,5,1,nullptr);
+ }
+ else drawDashboard();
+ if(rotated)std::cout<<"</g>";
  std::cout<<"</g></svg>";
 }
 """
@@ -103,6 +115,12 @@ with tempfile.TemporaryDirectory() as directory:
         ("water", ["1"]),
         ("bars", ["1", "multiple"]),
         ("tasks", ["2"]),
+        ("conversation-menu", ["0"]),
+        ("conversation-menu-pets", ["0", "pets"]),
+        ("conversation-menu-tailnet", ["0", "pets", "wifi"]),
+        ("conversation-menu-no-pet", ["0", "missing", "missing"]),
+        ("conversation-menu-disabled", ["0", "disabled"]),
+        ("wifi-menu", ["3"]),
         ("bars-rotated", ["1", "multiple", "rotated"]),
         ("tasks-rotated", ["2", "multiple", "rotated"]),
     ]:

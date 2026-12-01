@@ -44,6 +44,7 @@ def test_settings_save_preserves_connection_and_reloads(settings):
         {"speaker": True},
         {"speaker": -1},
         {"provider": "browser"},
+        {"conversation_mode": "web"},
         {"face": "../../x"},
         {"agent_id": "absent"},
         {"voice_url": "http://attacker"},
@@ -224,3 +225,23 @@ def test_preview_reports_fallback_and_uses_edited_paths(
     preview = settings.preview({"image_closed": "face.png", "image_open": "face.png"})
     assert preview["fallback"] is False
     assert preview["closed"] == preview["open"]
+
+
+def test_legacy_conversation_mode_does_not_override_agent_configuration(settings):
+    settings.save({"agent_id": "other"})
+    saved = json.loads(settings.path.read_text())
+    saved["conversation"]["conversation_mode"] = "web"
+    saved["characters"][0]["conversation_mode"] = "web"
+    settings.path.write_text(json.dumps(saved))
+    reloaded = Settings(Mock(), settings.path, "http://localhost:18888")
+    reloaded.agents = settings.agents
+
+    config = reloaded.get()
+    assert config["agent_id"] == "other"
+    assert "conversation_mode" not in config
+    assert "conversation_mode" not in config["characters"][0]
+
+    reloaded.save({"speaker": 3})
+    persisted = json.loads(settings.path.read_text())
+    assert "conversation_mode" not in persisted["conversation"]
+    assert "conversation_mode" not in persisted["characters"][0]

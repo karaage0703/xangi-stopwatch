@@ -31,12 +31,14 @@ class Settings:
         self.conversation = None
         self.config = json.loads(self.path.read_text()) if self.path.exists() else {}
         self.voice = {**DEFAULTS, **self.config.get("conversation", {})}
-        # Ignore the retired opt-in flag in existing configuration files.
+        # Ignore retired settings in existing configuration files.
         self.voice.pop("enabled", None)
+        self.voice.pop("conversation_mode", None)
         self.characters = self.config.get("characters") or [
             {"id": "default", **{k: self.voice[k] for k in DEFAULTS}}
         ]
         for character in self.characters:
+            character.pop("conversation_mode", None)
             for key, value in IMAGE_SETTINGS.items():
                 character.setdefault(key, value)
         self.selected = self.config.get("active_character", self.characters[0]["id"])

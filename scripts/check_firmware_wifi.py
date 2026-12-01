@@ -33,6 +33,7 @@ struct String : std::string {
  int indexOf(char c,int start=0) const { auto p=find(c,start);return p==npos?-1:int(p); }
  String substring(int a) const { return substr(a); }
  String substring(int a,int b) const { return substr(a,b-a); }
+ void remove(size_t at){resize(at);}
 };
 struct Lock {};
 struct Settings {
@@ -47,9 +48,26 @@ struct Settings {
 const char* XANGI_TAILNET_WIFI_SSID="";
 const char* XANGI_TAILNET_WIFI_PASSWORD="";
 uint32_t millis(){return 100;}
+uint32_t wifiRestartAt=0,nextBootDraw=0;
 bool conversationBusy=false,micRecording=false,micReady=false,micStart=false,playing=false;
+bool wifiMenuOpen=false,faceShown=false;
+int lastFrame=0,bootDraws=0,faceDraws=0;
+void showFrame(int){++faceDraws;}
+void showBootScreen(){++bootDraws;}
+void presentCanvas(){}
 std::deque<int> audio;
 struct Channel {bool net=false;String response;bool line(const String& s){response=s;return true;}};
+constexpr int TFT_BLACK=0,TFT_WHITE=1,TFT_DARKGREY=2,TFT_CYAN=3,middle_center=0;
+namespace fonts { int lgfxJapanGothic_20,lgfxJapanGothic_24,lgfxJapanGothic_28; }
+#include "conversation_menu.h"
+#include "wifi_menu.h"
+struct Canvas {
+ String notice;
+ void fillScreen(int){} void fillRoundRect(int,int,int,int,int,int){}
+ void setTextDatum(int){} void setTextColor(int){} void setFont(int*){}
+ void drawString(const String& text,int,int){notice=text;}
+ int textWidth(const String& text){return text.size()*10;}
+} canvas;
 """
 tests = r"""
 int main(){
@@ -76,6 +94,27 @@ int main(){
  setup("old-home","corrected-password");assert(wifiBuiltIn(0)&&wifiPassword(0)=="corrected-password");
  // With no embedded Wi-Fi, the old ADD command can also use slot zero.
  settings.data.clear();XANGI_TAILNET_WIFI_SSID="";command(usb,"WIFI_ADD:686f6d65,3132333435363738");assert(wifiSSID(0)=="home");
+ // The on-device menu works cold, skips empty slots, and lets a user undo a bad choice.
+ settings.data["w4s"]="hotspot";settings.selected=0;wifiRestartAt=0;
+ openWifiMenu();assert(wifiMenuOpen&&wifiMenuCount==2&&wifiMenuSlots[1]==4);
+ updateWifiMenu(0,0,true,233,130);assert(settings.selected==0&&!wifiRestartAt);
+ updateWifiMenu(0,0,true,233,146);assert(settings.selected==0&&!wifiRestartAt); // row gap
+ assert(wifiMenuRow(74,93,5)==0&&wifiMenuRow(391,367,5)==4);
+ assert(wifiMenuRow(392,367,5)==-1);
+ settings.data["w4s"]="renamed";
+ updateWifiMenu(0,0,true,233,180);assert(settings.selected==0&&!wifiRestartAt&&canvas.notice=="一覧が変わりました");
+ settings.fail=true;
+ updateWifiMenu(0,0,true,233,180);assert(settings.selected==0&&!wifiRestartAt);
+ settings.fail=false;conversationBusy=true;
+ updateWifiMenu(0,0,true,233,180);assert(settings.selected==0&&!wifiRestartAt);
+ conversationBusy=false;
+ updateWifiMenu(0,0,true,233,180);assert(settings.selected==4&&wifiRestartAt==1600);
+ wifiRestartAt=0; // model restart followed by a connection failure
+ openWifiMenu();updateWifiMenu(0,0,true,233,130);assert(settings.selected==0&&wifiRestartAt==1600);
+ updateWifiMenu(0,-100,false,0,0);assert(!wifiMenuOpen&&bootDraws==1);
+ faceShown=true;openWifiMenu();assert(canvas.notice==MENU_BACK_HINT);
+ updateWifiMenu(0,100,false,0,0);
+ assert(!wifiMenuOpen&&faceDraws==1);
  return 0;
 }
 """
@@ -90,10 +129,20 @@ with tempfile.TemporaryDirectory() as directory:
         + tests
     )
     subprocess.run(
-        ["c++", "-std=c++17", str(path / "test.cpp"), "-o", str(path / "test")],
+        [
+            "c++",
+            "-std=c++17",
+            "-I",
+            str(
+                Path(__file__).resolve().parents[1] / "firmware/examples/stopwatch/main"
+            ),
+            str(path / "test.cpp"),
+            "-o",
+            str(path / "test"),
+        ],
         check=True,
     )
     subprocess.run([str(path / "test")], check=True)
 print(
-    "PASS: first setup, update, open network, failed save, busy, validation, USB-only, capacity, legacy migration/deletion"
+    "PASS: USB Wi-Fi setup, legacy profiles, on-device selection, offline recovery and failed-save handling"
 )

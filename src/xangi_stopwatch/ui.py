@@ -47,7 +47,7 @@ body{font-family:var(--font);background:var(--canvas);color:var(--ink)}main{back
 <p><a href="#wifi">初回のWi-Fi設定・接続の復旧</a></p>
 <section aria-label="会話の表示"><h2>会話</h2><p id="conversationState" role="status">接続を確認しています…</p><p class="hint">自分の認識結果</p><div id="transcript" class="bubble user">まだ会話がありません</div><p class="hint">返答</p><div id="reply" class="bubble assistant">ここに返答が表示されます</div></section>
 <form id="conversation"><h2>キャラ設定</h2>
-<p class="hint">① キャラを選ぶ → ② そのキャラのAgent・声・顔を変更 → ③「このキャラを保存」。別のキャラを作るときは「複製して追加」を押します。</p>
+<p class="hint">キャラごとにAgent・声・顔を保存できます。</p>
 <label for="character">使用・編集するキャラ</label><select id="character" disabled></select>
 <button id="duplicateCharacter" type="button" disabled>複製して追加</button>
 <button id="deleteCharacter" type="button" disabled>削除</button>
@@ -58,6 +58,7 @@ body{font-family:var(--font);background:var(--canvas);color:var(--ink)}main{back
 <p class="hint">Aで録音、もう一度Aで送信。Bで次のキャラへ。録音中のBは取消です。</p>
 <label for="agent">このキャラで会話するAgent</label><select id="agent" required><option value="">読み込み中…</option></select>
 <p class="hint">xangi本体に登録したAgentから選びます。キャラごとに別のAgentを保存できます。同じAgentを複数のキャラで使うこともできます。顔は選択したAgentのワークスペースから自動で読み込みます。</p>
+<p class="hint">AgentにDiscordまたはSlackの作業チャンネルが設定されていると、認識した内容と返答がそちらにも表示されます。</p>
 <label for="language">言語</label><select id="language"><option value="ja-JP">日本語</option><option value="en-US">英語</option><option value="zh-CN">中国語</option><option value="es-ES">スペイン語</option><option value="fr-FR">フランス語</option><option value="pt-BR">ポルトガル語</option></select>
 <label for="provider">読み上げ</label><select id="provider"><option value="voicevox">VOICEVOX</option><option value="piper">Piper</option></select>
 <label for="speaker">VOICEVOXの声</label><select id="speaker"></select><p class="hint" id="voiceHint"></p>
@@ -170,7 +171,7 @@ let volumeLoaded=false,displayLoaded=false;
 const states={idle:'Aで録音できます',recording:'録音中：Aで送信・Bで停止',transcribing:'音声を認識しています…',thinking:'返答を考えています…',speaking:'返答を読み上げています',unavailable:'会話を準備できません',connecting:'接続しています…',disconnected:'接続待ち',error:'会話エラー'};
 async function refreshConversation(){try{if(document.hidden)return;const d=await request('settings');if(activeCharacter&&d.activeCharacter&&d.activeCharacter!==activeCharacter)applyCharacter(await request('config'));if(!displayLoaded&&d.batteryPosition){$('batteryPosition').value=d.batteryPosition;$('batteryPosition').disabled=false;$('saveDisplay').disabled=false;displayLoaded=true;}if(!volumeLoaded){$('volume').value=d.volume;$('value').textContent=d.volume;$('volume').disabled=false;$('saveVolume').disabled=false;volumeLoaded=true;}$('conversationState').textContent=d.conversationError||states[d.conversation]||d.conversation;$('transcript').textContent=d.transcript||'まだ認識結果がありません';$('reply').textContent=d.reply||'ここに返答が表示されます';}catch{$('conversationState').textContent='StopWatchに接続できません。再接続を待っています。';}finally{setTimeout(refreshConversation,2000);}}refreshConversation();
 $('volume').oninput=()=>$('value').textContent=$('volume').value;
-$('conversation').onsubmit=async e=>{e.preventDefault();$('saveConversation').disabled=true;try{applyCharacter(await request('config',{name:$('characterName').value,agent_id:$('agent').value,provider:$('provider').value,speaker:Number($('speaker').value),language:$('language').value,image_closed:$('imageClosed').value,image_open:$('imageOpen').value}));$('characterStatus').textContent='「'+$('characterName').value+'」のAgent・声・顔を保存しました。';}catch(e){$('characterStatus').textContent=e.message;}finally{$('saveConversation').disabled=false;}};
+$('conversation').onsubmit=async e=>{e.preventDefault();$('saveConversation').disabled=true;try{applyCharacter(await request('config',{name:$('characterName').value,agent_id:$('agent').value,provider:$('provider').value,speaker:Number($('speaker').value),language:$('language').value,image_closed:$('imageClosed').value,image_open:$('imageOpen').value}));$('characterStatus').textContent='「'+$('characterName').value+'」のキャラ設定を保存しました。';}catch(e){$('characterStatus').textContent=e.message;}finally{$('saveConversation').disabled=false;}};
 $('volumeForm').onsubmit=async e=>{e.preventDefault();$('saveVolume').disabled=true;try{await request('settings',{volume:Number($('volume').value)});status.textContent='音量を保存しました。';}catch(e){status.textContent=e.message;}finally{$('saveVolume').disabled=false;}};
 $('displayForm').onsubmit=async e=>{e.preventDefault();$('saveDisplay').disabled=true;try{await request('settings',{batteryPosition:$('batteryPosition').value});$('displayStatus').textContent='表示位置を保存しました。';}catch(e){$('displayStatus').textContent=e.message;}finally{$('saveDisplay').disabled=false;}};
 </script></html>""".replace("__MAX_VOLUME__", str(MAX_VOLUME))

@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cJSON.h>
+#include "conversation_menu.h"
 #include "navigation.h"
+#include "pet_frames.h"
 #include "rotation.h"
 #include <Preferences.h>
 #include <mbedtls/base64.h>
@@ -17,6 +19,7 @@
 #include <WiFi.h>
 #include <esp_wifi.h>
 #include "wifi_endpoint.h"
+#include "wifi_menu.h"
 #include <atomic>
 #include <time.h>
 #include "microlink.h"
@@ -48,6 +51,22 @@ String micError;
 
 bool characterNextPending = false;
 bool conversationBusy = false, stopPending = false, stopRequested = false;
+bool menuOpen = false, petsMode = false;
+#ifdef XANGI_STOPWATCH_TAILNET
+bool wifiMenuOpen = false;
+uint32_t wifiRestartAt = 0;
+void openWifiMenu();
+void closeWifiMenu();
+void updateWifiMenu(int dx, int dy, bool tapped, int x, int y);
+#endif
+bool conversationMenuSupported = false, newConversationPending = false;
+uint32_t newConversationNoticeUntil = 0;
+uint32_t nextPetFrame = 0;
+uint32_t petWaitUntil = 0;
+size_t petFrameIndex = 0;
+uint8_t* petData = nullptr;
+PetFrames petFrames{};
+const PetAnimation* currentPetAnimation = nullptr;
 int batteryPercent = -1;
 bool batteryCharging = false;
 String batteryPosition = "right";
@@ -175,28 +194,98 @@ template<class Display> void drawBootScreen(Display& display) {
     display.drawString("接続に時間がかかっています", 233, 339);
     display.drawString("自動で再試行します", 233, 372);
   }
+#ifdef XANGI_STOPWATCH_TAILNET
+  if (canvasReady) {
+    display.setFont(&fonts::lgfxJapanGothic_20);
+    display.drawString("下スワイプでWi-Fiを選ぶ", 233, 410);
+  }
+#endif
 }
 void showBootScreen() {
   Lock lock;
+#ifdef XANGI_STOPWATCH_TAILNET
+  if (wifiMenuOpen) return;
+#endif
   if (faceShown || dashboardView || millis() < nextBootDraw) return;
   nextBootDraw = millis() + 1000;
   if (canvasReady) { drawBootScreen(canvas); presentCanvas(); }
   else drawBootScreen(M5.Display);
 }
+bool canOpenMenu() {
+  return canvasReady && faceShown && !dashboardView && !micRecording && !micStart &&
+         !micReady && !conversationBusy && !playing && audio.empty() && !stopRequested;
+}
+bool canResetConversation() {
+  return conversationMenuSupported && micButtons && !newConversationPending;
+}
+template<class Display> void drawPet(Display& display) {
+  const PetAnimation* sequence = &petFrames.idle;
+  if (playing || !audio.empty()) {
+    sequence = &petFrames.talking;
+  } else if (micRecording) {
+    sequence = &petFrames.recording;
+  } else if (conversationBusy && !stopRequested) {
+    sequence = &petFrames.thinking;
+  }
+  const uint32_t now = millis();
+  if (currentPetAnimation != sequence) {
+    currentPetAnimation = sequence;
+    petFrameIndex = 0;
+    nextPetFrame = now + 167;
+  } else if (int32_t(now - nextPetFrame) >= 0) {
+    petFrameIndex = (petFrameIndex + 1) % sequence->count;
+    nextPetFrame = now + 167;
+  }
+  drawPetFrame(display, sequence->frames[petFrameIndex]);
+}
+template<class Display> void drawCharacter(Display& display, const std::vector<uint8_t>& avatar) {
+  const auto view = petView(petsMode, petData, petWaitUntil != 0);
+  if (view == PetView::avatar) {
+    display.drawJpg(avatar.data(), avatar.size(), 0, 0, 466, 466, 0, 0, 1.0f, 1.0f, middle_center);
+    return;
+  }
+  display.fillScreen(TFT_BLACK);
+  if (view == PetView::pet) {
+    drawPet(display);
+    return;
+  }
+  display.setFont(&fonts::lgfxJapanGothic_24);
+  display.setTextColor(TFT_WHITE);
+  display.setTextDatum(middle_center);
+  display.drawString(view == PetView::loading ? "Petsを準備中" : "Petsを表示できません", 233, 233);
+}
 void showFrame(int slot) {
   if (slot >= 0 && slot < 64 && !frames[slot].empty()) {
     faceShown = true;
     lastFrame = slot;
+#ifdef XANGI_STOPWATCH_TAILNET
+    if (wifiMenuOpen) return;
+#endif
     if (dashboardView) return;
     const auto& data = frames[slot];
     if (canvasReady) {
-      canvas.fillScreen(TFT_BLACK);
-      canvas.drawJpg(data.data(), data.size(), 0, 0, 466, 466, 0, 0, 1.0f, 1.0f, middle_center);
-      if (textVisible && voiceLabel.length()) {
-        canvas.fillRoundRect(83, 378, 300, 48, 12, TFT_BLACK);
+      if (menuOpen) {
+#ifdef XANGI_STOPWATCH_TAILNET
+        constexpr bool hasWifi = true;
+#else
+        constexpr bool hasWifi = false;
+#endif
+        drawConversationMenu(canvas, petsMode, canResetConversation(), petData, hasWifi);
+        presentCanvas();
+        return;
+      }
+      if (!petsMode) canvas.fillScreen(TFT_BLACK);
+      drawCharacter(canvas, data);
+      const bool resetNotice = !micRecording && !conversationBusy &&
+                               (newConversationPending || newConversationNoticeUntil);
+      if (resetNotice || (textVisible && voiceLabel.length())) {
+        canvas.fillRoundRect(73, 378, 320, 48, 12, TFT_BLACK);
         canvas.setFont(&fonts::lgfxJapanGothic_24);
         canvas.setTextColor(TFT_WHITE); canvas.setTextDatum(middle_center);
-        canvas.drawString(voiceLabel, 233, 402);
+        canvas.drawString(resetNotice ? (newConversationPending ? "切り替えを待っています"
+                                                               : "次の録音から新しい会話")
+                                      : voiceLabel,
+                          233, 402);
       }
       if (!captionLines.empty()) {
         canvas.fillRoundRect(51, 274, 364, 98, 14, TFT_WHITE);
@@ -213,10 +302,15 @@ void showFrame(int slot) {
       drawBattery(canvas);
       presentCanvas();
     } else {
-      M5.Display.drawJpg(data.data(), data.size(), 0, 0, 466, 466, 0, 0, 1.0f, 1.0f, middle_center);
+      drawCharacter(M5.Display, data);
       drawBattery(M5.Display);
     }
   }
+}
+void closeConversationMenu() {
+  if (!menuOpen) return;
+  menuOpen = false;
+  showFrame(lastFrame);
 }
 void stopAudio() {
   Lock lock;
@@ -319,9 +413,16 @@ void updateButtons() {
   const auto& touch = M5.Touch.getDetail();
   {
     Lock lock;
+#ifdef XANGI_STOPWATCH_TAILNET
+    if (wifiRestartAt) return;
+    const bool canRotate = !wifiMenuOpen;
+    constexpr bool hasWifi = true;
+#else
+    constexpr bool canRotate = true, hasWifi = false;
+#endif
     bool wasRotating = screenRotation.active;
     bool consumed = screenRotation.update(touch.isPressed(), touch.x, touch.y, millis(),
-                                         rotationReady);
+                                         rotationReady && !menuOpen && canRotate);
     if (consumed) {
       bool finished = !touch.isPressed();
       if (finished && savedScreenAngle != screenRotation.angle) {
@@ -337,19 +438,64 @@ void updateButtons() {
     if (touch.wasReleased() && !consumed) {
       int dx = touch.distanceX(), dy = touch.distanceY();
       ScreenRotation::toDisplayDelta(dx, dy, rotationReady ? screenRotation.angle : 0);
-      int moved = canvasReady ? navigateDashboard(dx, dy, dashboardView, dashboardPage, dashboardPages()) : 0;
-      if (moved) {
-        if (dashboardView) drawDashboard();
-        else { showFrame(lastFrame); nextBootDraw = 0; }
-      } else if (touch.wasClicked() && std::abs(touch.distanceX()) < 20 && std::abs(touch.distanceY()) < 20 && !dashboardView && faceShown) {
-        textVisible = !textVisible;
-        settings.putBool("textVisible", textVisible);
+      const bool tapped = touch.wasClicked() && std::abs(touch.distanceX()) < 20 &&
+                          std::abs(touch.distanceY()) < 20;
+      int x = touch.x - 233, y = touch.y - 233;
+      ScreenRotation::toDisplayDelta(x, y, rotationReady ? screenRotation.angle : 0);
+#ifdef XANGI_STOPWATCH_TAILNET
+      if (wifiMenuOpen) {
+        updateWifiMenu(dx, dy, tapped, x + 233, y + 233);
+      } else if (!faceShown && !dashboardView && canvasReady && menuSwipe(dx, dy) > 0) {
+        openWifiMenu();
+      } else
+#endif
+      if (menuOpen) {
+        if (menuSwipe(dx, dy) != 0 || !canOpenMenu()) {
+          closeConversationMenu();
+        } else if (tapped) {
+          const auto action = menuTap(x + 233, y + 233, canResetConversation(), hasWifi);
+#ifdef XANGI_STOPWATCH_TAILNET
+          if (action == MenuAction::wifi) openWifiMenu();
+#endif
+          if (action == MenuAction::newConversation) {
+            newConversationPending = true;
+            closeConversationMenu();
+          } else if (action == MenuAction::avatar || action == MenuAction::pets) {
+            const bool selected = action == MenuAction::pets;
+            if (selected != petsMode) {
+              petsMode = selected;
+              settings.putBool("petsMode", petsMode);
+              currentPetAnimation = nullptr;
+            }
+            closeConversationMenu();
+          }
+        }
+      } else if (canOpenMenu() && menuSwipe(dx, dy) != 0) {
+        menuOpen = true;
         showFrame(lastFrame);
+      } else {
+        int moved = canvasReady ? navigateDashboard(dx, dy, dashboardView, dashboardPage, dashboardPages()) : 0;
+        if (moved) {
+          if (dashboardView) drawDashboard();
+          else { showFrame(lastFrame); nextBootDraw = 0; }
+        } else if (tapped && !dashboardView && faceShown) {
+          textVisible = !textVisible;
+          settings.putBool("textVisible", textVisible);
+          showFrame(lastFrame);
+        }
       }
     }
+#ifdef XANGI_STOPWATCH_TAILNET
+    if (wifiRestartAt) return;
+    if (wifiMenuOpen) {
+      if (M5.BtnB.wasPressed()) closeWifiMenu();
+      return;
+    }
+#endif
   }
   if (M5.BtnA.wasPressed()) {
     Lock lock;
+    closeConversationMenu();
     if (micButtons && !stopRequested && !conversationBusy) {
       if (micRecording) micFinish = true;
       else if (!micReady && !micStart) micStart = true;
@@ -357,6 +503,7 @@ void updateButtons() {
   }
   if (M5.BtnB.wasPressed()) {
     Lock lock;
+    closeConversationMenu();
     if (micRecording || micStart) {
       micCancel = true; micReady = false; micStart = false;
     } else if (conversationBusy || playing || !audio.empty() || stopRequested) {
@@ -383,7 +530,6 @@ bool receive(Channel& io, uint8_t* data, size_t size) {
 }
 #ifdef XANGI_STOPWATCH_TAILNET
 constexpr int WIFI_PROFILE_COUNT = 5;
-uint32_t wifiRestartAt = 0;
 String wifiKey(int slot, const char* suffix) { return "w" + String(slot) + suffix; }
 String hexString(const String& value) {
   const char* digits = "0123456789abcdef"; String result;
@@ -414,6 +560,58 @@ String wifiCredential(int slot, bool password) {
 }
 String wifiSSID(int slot) { return wifiCredential(slot, false); }
 String wifiPassword(int slot) { return wifiCredential(slot, true); }
+
+const char* selectWifiProfile(int slot) {
+  if (slot < 0 || slot >= WIFI_PROFILE_COUNT || wifiSSID(slot).isEmpty())
+    return "Wi-Fi not found";
+  if (micRecording || micReady || micStart || conversationBusy || playing || !audio.empty())
+    return "device busy";
+  if (!settings.putUChar("wifiSlot", slot)) return "Wi-Fi save failed";
+  wifiRestartAt = millis() + 1500;
+  return nullptr;
+}
+
+int wifiMenuCount = 0, wifiMenuSlots[WIFI_PROFILE_COUNT];
+String wifiMenuSsids[WIFI_PROFILE_COUNT];
+
+void showWifiMenu(const char* notice = nullptr) {
+  wifiMenuCount = 0;
+  const int selected = settings.getUChar("wifiSlot", 0);
+  int selectedRow = -1;
+  for (int slot = 0; slot < WIFI_PROFILE_COUNT; ++slot) {
+    String ssid = wifiSSID(slot);
+    if (ssid.isEmpty()) continue;
+    wifiMenuSlots[wifiMenuCount] = slot;
+    wifiMenuSsids[wifiMenuCount] = ssid;
+    if (slot == selected) selectedRow = wifiMenuCount;
+    ++wifiMenuCount;
+  }
+  drawWifiMenu(canvas, wifiMenuSsids, wifiMenuCount, selectedRow, notice);
+  presentCanvas();
+}
+void openWifiMenu() {
+  wifiMenuOpen = true;
+  showWifiMenu();
+}
+void closeWifiMenu() {
+  wifiMenuOpen = false;
+  if (faceShown) showFrame(lastFrame);
+  else { nextBootDraw = 0; showBootScreen(); }
+}
+void updateWifiMenu(int dx, int dy, bool tapped, int x, int y) {
+  if (menuSwipe(dx, dy) != 0) { closeWifiMenu(); return; }
+  if (!tapped) return;
+  int row = wifiMenuRow(x, y, wifiMenuCount);
+  if (row < 0) return;
+  const int slot = wifiMenuSlots[row];
+  if (wifiSSID(slot) != wifiMenuSsids[row]) {
+    showWifiMenu("一覧が変わりました");
+    return;
+  }
+  if (slot == settings.getUChar("wifiSlot", 0)) return;
+  if (selectWifiProfile(slot)) showWifiMenu("切り替えできませんでした");
+  else showWifiMenu("切り替え中・再起動します");
+}
 
 #endif
 bool command(Channel& io, const String& line) {
@@ -502,9 +700,8 @@ bool command(Channel& io, const String& line) {
       settings.remove(wifiKey(slot, "p").c_str());
       settings.remove("wifiLastAP");
     } else {
-      if (micRecording || micReady || micStart || playing || !audio.empty()) return io.line("{\"status\":\"error\",\"error\":\"device busy\"}");
-      if (settings.putUChar("wifiSlot", slot) == 0) return io.line("{\"status\":\"error\",\"error\":\"Wi-Fi save failed\"}");
-      wifiRestartAt = millis() + 1500;
+      if (const char* error = selectWifiProfile(slot))
+        return io.line(String("{\"status\":\"error\",\"error\":\"") + error + "\"}");
     }
     return io.line("{\"status\":\"ok\"}");
   }
@@ -535,6 +732,16 @@ bool command(Channel& io, const String& line) {
     if (row.length()) captionLines.push_back(row);
     nextCaption = millis() + captionPageMs;
     showFrame(lastFrame);
+    return io.line("{\"status\":\"ok\"}");
+  }
+  if (line == "CONVERSATION_NEW:enable" || line == "CONVERSATION_NEW:ack") {
+    Lock lock;
+    if (line.endsWith(":enable")) conversationMenuSupported = true;
+    else if (newConversationPending) {
+      newConversationPending = false;
+      newConversationNoticeUntil = millis() + 2200;
+    }
+    if (faceShown) showFrame(lastFrame);
     return io.line("{\"status\":\"ok\"}");
   }
   if (line == "MIC_BUTTON:on" || line == "MIC_BUTTON:off") {
@@ -593,7 +800,7 @@ bool command(Channel& io, const String& line) {
 #endif
   if (line == "STATUS") {
     Lock lock;
-    return io.line(String("{\"state\":\"ready\",\"version\":\"stopwatch-voice-0.8\",\"device\":\"stopwatch\",\"dashboard\":true,\"display_width\":466,\"display_height\":466,\"servo\":false,\"camera\":false,\"puzzle\":false,\"stack_led\":false,\"mic_button\":false,\"head_touch_avatar\":false,\"head_pet_sound\":false,\"caption\":true,\"caption_index\":true,\"mic_base64\":true,\"microphone\":true,\"character_button\":true,\"conversation_stop\":true,\"mic_read_max\":16384,\"playing\":") + (playing ? "true" : "false") + ",\"queued\":" + audio.size() + ",\"volume\":" + volume + ",\"battery_position\":\"" + batteryPosition + "\",\"text_visible\":" + (textVisible ? "true" : "false") + ",\"battery_percent\":" + batteryPercent + ",\"battery_charging\":" + (batteryCharging ? "true" : "false") + ",\"mic_recording\":" + (micRecording ? "true" : "false") + ",\"mic_ready\":" + (micReady ? "true" : "false") + ",\"mic_id\":" + micId + ",\"mic_bytes\":" + micCount * 2 + "}");
+    return io.line(String("{\"state\":\"ready\",\"version\":\"stopwatch-voice-0.10\",\"device\":\"stopwatch\",\"dashboard\":true,\"display_width\":466,\"display_height\":466,\"servo\":false,\"camera\":false,\"puzzle\":false,\"stack_led\":false,\"mic_button\":false,\"head_touch_avatar\":false,\"head_pet_sound\":false,\"caption\":true,\"caption_index\":true,\"mic_base64\":true,\"microphone\":true,\"character_button\":true,\"conversation_stop\":true,\"mic_read_max\":16384,\"playing\":") + (playing ? "true" : "false") + ",\"queued\":" + audio.size() + ",\"volume\":" + volume + ",\"battery_position\":\"" + batteryPosition + "\",\"text_visible\":" + (textVisible ? "true" : "false") + ",\"battery_percent\":" + batteryPercent + ",\"battery_charging\":" + (batteryCharging ? "true" : "false") + ",\"workspace_pets\":true,\"workspace_pet_wait\":true,\"new_conversation_pending\":" + (newConversationPending ? "true" : "false") + ",\"mic_recording\":" + (micRecording ? "true" : "false") + ",\"mic_ready\":" + (micReady ? "true" : "false") + ",\"mic_id\":" + micId + ",\"mic_bytes\":" + micCount * 2 + "}");
   }
   if (line.startsWith("DASH:")) {
     long size = line.substring(5).toInt();
@@ -614,15 +821,26 @@ bool command(Channel& io, const String& line) {
     if (M5.Speaker.isPlaying()) return io.line("{\"status\":\"error\",\"error\":\"speaker stop timeout\"}");
     return io.line("{\"status\":\"ok\",\"audio_stopped\":true}");
   }
-  if (line.startsWith("WAV:") || line.startsWith("SIMG:") || line.startsWith("IMAGE:")) {
+  if (line == "PET_CLEAR" || line == "PET_WAIT") {
+    Lock lock;
+    free(petData); petData = nullptr; petFrames = {};
+    currentPetAnimation = nullptr;
+    petWaitUntil = line == "PET_WAIT" ? millis() + 12000 : 0;
+    if (faceShown) showFrame(lastFrame);
+    return io.line("{\"status\":\"ok\"}");
+  }
+  if (line.startsWith("WAV:") || line.startsWith("SIMG:") || line.startsWith("IMAGE:") ||
+      line.startsWith("PETIMG:")) {
     bool wav = line.startsWith("WAV:");
+    bool pet = line.startsWith("PETIMG:");
     int slot = 0;
     long requested = 0;
     if (line.startsWith("SIMG:")) {
       int comma = line.indexOf(',');
       if (comma > 5) { slot = line.substring(5, comma).toInt(); requested = line.substring(comma + 1).toInt(); }
     } else requested = line.substring(line.indexOf(':') + 1).toInt();
-    if (slot < 0 || slot >= 64 || requested <= 0 || size_t(requested) > (wav ? MAX_AUDIO : MAX_IMAGE))
+    size_t limit = pet ? MAX_PET_BYTES : (wav ? MAX_AUDIO : MAX_IMAGE);
+    if (slot < 0 || slot >= 64 || requested <= 0 || size_t(requested) > limit)
       return io.line("{\"status\":\"error\",\"error\":\"invalid payload size or slot\"}");
     uint32_t receiveEpoch;
     {
@@ -643,6 +861,14 @@ bool command(Channel& io, const String& line) {
         free(data); return io.line("{\"status\":\"error\",\"error\":\"invalid WAV\"}");
       }
       audio.push_back({data, size_t(requested)});
+    } else if (pet) {
+      if (!parsePetFrames(data, requested, petFrames)) {
+        free(data); return io.line("{\"status\":\"error\",\"error\":\"invalid pet frames\"}");
+      }
+      free(petData); petData = data;
+      petWaitUntil = 0;
+      currentPetAnimation = nullptr;
+      if (faceShown) showFrame(lastFrame);
     } else {
       size_t total = requested;
       for (int i = 0; i < 64; ++i) if (i != slot) total += frames[i].size();
@@ -940,7 +1166,8 @@ void networkTask(void*) {
     String line;
     while (wifiReady() && microlink_tcp_is_connected(io.socket) && readLine(io, line)) {}
     stopAudio();
-    { Lock lock; micCancel = true; micReady = false; micStart = false; micButtons = false; }
+    { Lock lock; micCancel = true; micReady = false; micStart = false; micButtons = false;
+      conversationBusy = false; stopRequested = false; conversationMenuSupported = false; }
     microlink_tcp_close(io.socket);
     networkActive = false;
     vTaskDelay(pdMS_TO_TICKS(1000));
@@ -961,6 +1188,7 @@ void setup() {
   batteryPosition = settings.getString("batteryPos", "right");
   if (batteryPosition != "left" && batteryPosition != "center" && batteryPosition != "hidden") batteryPosition = "right";
   textVisible = settings.getBool("textVisible", true);
+  petsMode = settings.getBool("petsMode", false);
   screenRotation.angle = ScreenRotation::normalize(settings.getFloat("screenAngle", settings.getFloat("avatarAngle", 0)));
   savedScreenAngle = screenRotation.angle;
   M5.Mic.end();
@@ -1035,9 +1263,24 @@ void loop() {
     if ((captionPage + 1) * 2 < captionLines.size() && int32_t(millis() - nextCaption) >= 0) {
       ++captionPage; nextCaption = millis() + captionPageMs; showFrame(lastFrame);
     }
-    if (interval && !animation.empty() && int32_t(millis() - nextFrame) >= 0) {
-      showFrame(animation[frameIndex++ % animation.size()]);
-      nextFrame = millis() + interval;
+    const uint32_t now = millis();
+    if (petWaitUntil && int32_t(now - petWaitUntil) >= 0) {
+      petWaitUntil = 0;
+      if (faceShown && petsMode) showFrame(lastFrame);
+    }
+    if (newConversationNoticeUntil && int32_t(now - newConversationNoticeUntil) >= 0) {
+      newConversationNoticeUntil = 0;
+      showFrame(lastFrame);
+    }
+    if (interval && !animation.empty() && int32_t(now - nextFrame) >= 0) {
+      const int slot = animation[frameIndex++ % animation.size()];
+      if (petsMode && petData) lastFrame = slot;
+      else showFrame(slot);
+      nextFrame = now + interval;
+    }
+    if (petsMode && petData && faceShown && !dashboardView && !menuOpen && !micRecording &&
+        int32_t(now - nextPetFrame) >= 0) {
+      showFrame(lastFrame);
     }
   }
   delay(2);
