@@ -19,6 +19,16 @@ Managed capability: `device.stopwatch`。APIはxangiからのBearer認証を必�
 
 録音の再生や送信はSTOP確定後のみ。録音中のWAV再生は拒否する。接続復帰時は古い録音を破棄してから単独会話を再開する。
 
+### 本体メニューから新しい会話を始める
+
+対応ファーム（0.9以降）は`STATUS`にブール値`new_conversation_pending`を返します。ホストが`CONVERSATION_NEW:enable`を送ると、本体メニューで操作できるようになります。選択後、ホストは録音を処理する前に現在の会話IDを破棄し、`CONVERSATION_NEW:ack`で本体の要求を解除します。`mic_ready`と要求が同じ応答に入っているときも、新しい会話で録音を処理します。
+
+### ワークスペースのPets
+
+ファーム0.10以降の`STATUS.workspace_pets`は`true`です。拡張はxangi本体の `GET /api/agents/<id>/pet` と同Agentの画像URLを使います。画像から待機・録音・返答待ち・読み上げの4つのアニメーションを作り、`PETIMG:<bytes>` でまとめて送ります。各アニメーションは1 byteの個数（1〜8枚）と、各フレームの2 byte little-endianの長さとJPEG（192×208px）で構成します。上限は384 KiB。全フレームの検証後に一括で差し替えます。`PET_CLEAR`は保持中のペットを消去します。Petsモードはそのままで、「Petsを表示できません」と表示します。
+
+`STATUS.workspace_pet_wait: true` のファームでは、接続時にアバター画像を送る前に `PET_WAIT` を送れます。Petsモードは `PETIMG` が届くまで準備中を表示します。ペットが使えない場合は `PET_CLEAR` で待機を解除します。応答がなければ12秒後に待機を解除します。
+
 ### 無線診断（Tailnet版のみ）
 
 `NET_STATUS`は`wifi_status`（Arduino Wi-Fi状態値）、`has_ip`、`clock_ready`を返します。接続前はUSBから確認できます。時刻同期完了後にTailnet登録・接続を開始します。
@@ -38,7 +48,7 @@ Managed capability: `device.stopwatch`。APIはxangiからのBearer認証を必�
 ## 保存キャラ
 
 `GET /api/config`は現在の設定、`active_character`、保存順の`characters`を返します。
-`POST /api/config`で現在のキャラ名・Agent・音声・顔を保存します。
+`POST /api/config`で現在のキャラ名・Agent・音声・顔を保存します。録音送信時にxangi本体のAgent設定を参照し、作業チャンネルがあれば連携会話、なければWeb会話に送ります。
 `POST /api/characters`は`action`（`duplicate` / `select` / `delete`）と対象`id`を受けます。複製は保存済みの現在の設定を使います。最後の1件の削除は拒否します。
 
 `STATUS.character_button: true`のファームは録音中以外のBで`{"event":"character_next"}`を通知します。ホストは次の保存キャラへ切り替え、旧会話の音声を破棄します。録音中のBは端末内で録音を破棄し、切替イベントは送りません。

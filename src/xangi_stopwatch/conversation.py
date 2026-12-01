@@ -8,16 +8,21 @@ import base64
 import contextlib
 import io
 import json
+import logging
 import os
 import queue
 import re
 import struct
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 import wave
+from http.client import HTTPException
+
+from .pets import workspace_pet_update
 
 MIC_RATE = 16_000
 MIC_MAX_BYTES = MIC_RATE * 2 * 30
@@ -28,6 +33,7 @@ POLL_SECONDS = 0.5
 SERVICE_TIMEOUT_SECONDS = 120
 MAX_SERVICE_BYTES = 4_000_000
 TTS_CHUNK_CHARS = 80
+PET_REFRESH_SECONDS = 15
 
 
 def wav_from_pcm(pcm):
@@ -58,20 +64,36 @@ class Services:
         self.speaker = config.get("speaker", 1)
         self.image_config = config
         self.session_id = None
+        self.session_channel = None
+        self.session_revision = 0
+        self.session_lock = threading.Lock()
+
+    def reset_session(self):
+        with self.session_lock:
+            self.session_revision += 1
+            self.session_id = None
+            self.session_channel = None
 
     def face_images(self):
         from .faces import load_faces
 
         return load_faces(self, self.image_config)
 
-    def request(self, url, body, content_type="application/json"):
+    def request(
+        self,
+        url,
+        body,
+        content_type="application/json",
+        *,
+        timeout=SERVICE_TIMEOUT_SECONDS,
+    ):
         headers = {"Content-Type": content_type}
         token = os.environ.get("XANGI_TOKEN", "")
         if token and url.startswith(self.host_url + "/"):
             headers["Authorization"] = f"Bearer {token}"
         return urllib.request.urlopen(
             urllib.request.Request(url, data=body, headers=headers),
-            timeout=SERVICE_TIMEOUT_SECONDS,
+            timeout=timeout,
         )
 
     def json(self, path, payload):
@@ -91,20 +113,153 @@ class Services:
             result = json.loads(response.read(MAX_SERVICE_BYTES))
         return str(result.get("text", "")).strip()
 
-    def reply_chunks(self, text):
-        if not self.session_id:
+    def _host_json(self, path, payload=None, *, timeout=15):
+        body = None if payload is None else json.dumps(payload).encode()
+        try:
+            with self.request(self.host_url + path, body, timeout=timeout) as response:
+                return json.loads(response.read(MAX_SERVICE_BYTES))
+        except urllib.error.HTTPError as exc:
+            with exc:
+                try:
+                    error = json.loads(exc.read(8192)).get("error")
+                except (OSError, ValueError, AttributeError):
+                    error = None
+                raise RuntimeError(error or f"xangi: HTTP {exc.code}") from exc
+
+    def _agent_channel(self):
+        if not self.agent_id:
+            return None
+        agents = self._host_json("/api/agents")["agents"]
+        agent = next((a for a in agents if a["id"] == self.agent_id), None)
+        if agent is None:
+            raise RuntimeError("選択したAgentがxangiに見つかりません")
+        channel = agent.get("workChannel")
+        if channel is None:
+            return None
+        if (
+            not isinstance(channel, dict)
+            or channel.get("platform") not in ("discord", "slack")
+            or not isinstance(channel.get("channelId"), str)
+            or not channel["channelId"]
+        ):
+            raise RuntimeError("xangiの作業チャンネル設定を確認できません")
+        return {"platform": channel["platform"], "channelId": channel["channelId"]}
+
+    def _linked_updates(self, text, check_active, session_id, revision, channel):
+        if not session_id:
+            check_active()
+            session_id = self._host_json(
+                "/api/sessions",
+                {
+                    "mode": "linked",
+                    "agentId": self.agent_id,
+                    "expectedAgentId": self.agent_id,
+                    "expectedChannel": channel,
+                    "message": text,
+                    "requestId": uuid.uuid4().hex,
+                },
+            )["sessionId"]
+        base = "/api/sessions/" + urllib.parse.quote(session_id, safe="")
+        detail = self._host_json(base + "?limit=1")
+        if detail.get("lifecycle") == "closed":
+            with self.session_lock:
+                if self.session_revision == revision and self.session_id == session_id:
+                    self.session_id = None
+            raise RuntimeError(
+                "連携会話が終了しました。次の録音で新しい会話を開始します"
+            )
+        if not (
+            detail.get("linkedChannel")
+            and detail.get("platform") == channel["platform"]
+            and detail.get("petAgentId") == self.agent_id
+        ):
+            raise RuntimeError("連携会話の担当Agentを確認できません")
+        check_active()
+        with self.session_lock:
+            if self.session_revision != revision:
+                raise RuntimeError("conversation cancelled")
+            self.session_id = session_id
+        request_id = uuid.uuid4().hex
+        receipt = f"{base}/turn-requests/{request_id}"
+        check_active()
+        try:
+            turn = self._host_json(
+                base + "/turns", {"requestId": request_id, "message": text}
+            )["turn"]
+        except (OSError, HTTPException, RuntimeError, ValueError) as error:
+            status = getattr(error.__cause__, "code", 0)
+            if 400 <= status < 500:
+                raise
+            # The server may have accepted the input before the connection failed.
+            # Check its receipt without posting it a second time.
+            check_active()
+            try:
+                turn = self._host_json(receipt)["turn"]
+            except (OSError, HTTPException, RuntimeError, ValueError) as lookup_error:
+                raise RuntimeError(
+                    "連携会話の受付を確認できません。作業チャンネルの会話を確認してください"
+                ) from lookup_error
+        # xangi owns the turn lifetime. Each receipt request has its own timeout,
+        # and stopping on the device cancels the wait at the next check.
+        while turn["state"] in ("accepted", "running") or turn["delivery"] in (
+            "pending",
+            "sending",
+        ):
+            check_active()
+            version = json.dumps(
+                [turn["state"], turn["delivery"], turn["updatedAt"]],
+                separators=(",", ":"),
+            )
+            query = urllib.parse.urlencode({"after": version})
+            turn = self._host_json(f"{receipt}?{query}")["turn"]
+        check_active()
+        if turn["state"] != "completed":
+            raise RuntimeError(turn.get("error") or "連携会話が中断されました")
+        yield "done", turn.get("result") or ""
+        if turn["delivery"] in ("failed", "unknown"):
+            raise RuntimeError(
+                turn.get("deliveryError")
+                or "作業チャンネルへの投稿結果を確認できません"
+            )
+
+    def _web_updates(self, text, check_active, session_id, revision):
+        if not session_id:
             payload = (
                 {"agentId": self.agent_id}
                 if self.agent_id
                 else {"workspaceId": "default"}
             )
-            self.session_id = self.json("/api/sessions", payload)["sessionId"]
-        body = json.dumps({"appSessionId": self.session_id, "message": text}).encode()
+            created_id = self.json("/api/sessions", payload)["sessionId"]
+            with self.session_lock:
+                if self.session_revision != revision:
+                    raise RuntimeError("conversation cancelled")
+                if not self.session_id:
+                    self.session_id = created_id
+                session_id = self.session_id
+        check_active()
+        body = json.dumps({"appSessionId": session_id, "message": text}).encode()
+        try:
+            response = self.request(self.host_url + "/api/chat", body)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                with contextlib.suppress(OSError, ValueError), exc:
+                    error = json.loads(exc.read(1024))
+                    if (
+                        isinstance(error, dict)
+                        and error.get("error") == f"Session {session_id} not found"
+                    ):
+                        with self.session_lock:
+                            if (
+                                self.session_revision == revision
+                                and self.session_id == session_id
+                            ):
+                                # The next recording starts a new conversation.
+                                self.session_id = None
+            raise
         event = ""
-        streamed = ""
-        emitted = ""
-        with self.request(self.host_url + "/api/chat", body) as response:
+        with response:
             for raw in response:
+                check_active()
                 line = raw.decode("utf-8").strip()
                 if line.startswith("event:"):
                     event = line[6:].strip()
@@ -115,56 +270,83 @@ class Services:
                             str(data.get("message", "conversation failed"))
                         )
                     if event in ("text", "done"):
-                        full = str(
-                            data.get("fullText" if event == "text" else "response", "")
-                        )
-                        if not full:
-                            if event == "done":
-                                return
-                            continue
-                        if event == "done" and streamed.endswith(full):
-                            # The final answer can omit commentary from the stream.
-                            # Keep the spoken prefix within the answer, even when
-                            # its final chunk has not been synthesized yet.
-                            emitted = emitted[len(streamed) - len(full) :]
-                        elif not full.startswith(emitted):
-                            if event == "done" and emitted.endswith(full):
-                                return
-                            # Removing an internal suggestion block can also
-                            # remove newlines that were never sent to TTS.
-                            spoken = emitted.rstrip()
-                            emitted = spoken if full.startswith(spoken) else ""
-                        if event == "text":
-                            streamed = full
-                        pending = full[len(emitted) :]
-                        while pending:
-                            boundary = re.search(r"[。！？!?\n]", pending)
-                            length = (
-                                min(boundary.end(), TTS_CHUNK_CHARS)
-                                if boundary
-                                else TTS_CHUNK_CHARS
-                            )
-                            if (
-                                not boundary
-                                and len(pending) < TTS_CHUNK_CHARS
-                                and event != "done"
-                            ):
-                                break
-                            if length == TTS_CHUNK_CHARS:
-                                # Prefer a phrase boundary over cutting a word at
-                                # the hard limit. Keep latency and payload bounded.
-                                pauses = list(
-                                    re.finditer(r"[、，,；;\s]", pending[:length])
+                        yield (
+                            event,
+                            str(
+                                data.get(
+                                    "fullText" if event == "text" else "response", ""
                                 )
-                                if pauses and pauses[-1].end() >= TTS_CHUNK_CHARS // 2:
-                                    length = pauses[-1].end()
-                            chunk, pending = pending[:length], pending[length:]
-                            emitted += chunk
-                            if chunk.strip():
-                                yield chunk.strip()
+                            ),
+                        )
                         if event == "done":
                             return
-        raise RuntimeError("conversation ended without a reply")
+
+    def reply_chunks(self, text, *, check_active=lambda: None):
+        with self.session_lock:
+            revision = self.session_revision
+        check_active()
+        channel = self._agent_channel()
+        check_active()
+        with self.session_lock:
+            if self.session_revision != revision:
+                raise RuntimeError("conversation cancelled")
+            if self.session_channel != channel:
+                self.session_id = None
+                self.session_channel = channel
+            session_id = self.session_id
+        updates = (
+            self._linked_updates(text, check_active, session_id, revision, channel)
+            if channel is not None
+            else self._web_updates(text, check_active, session_id, revision)
+        )
+        streamed = ""
+        emitted = ""
+        finished = False
+        with contextlib.closing(updates):
+            for event, full in updates:
+                finished |= event == "done"
+                if not full:
+                    continue
+                if event == "done" and streamed.endswith(full):
+                    # The final answer can omit commentary from the stream.
+                    # Keep the spoken prefix within the answer, even when
+                    # its final chunk has not been synthesized yet.
+                    emitted = emitted[len(streamed) - len(full) :]
+                elif not full.startswith(emitted):
+                    if event == "done" and emitted.endswith(full):
+                        continue
+                    # Removing an internal suggestion block can also
+                    # remove newlines that were never sent to TTS.
+                    spoken = emitted.rstrip()
+                    emitted = spoken if full.startswith(spoken) else ""
+                if event == "text":
+                    streamed = full
+                pending = full[len(emitted) :]
+                while pending:
+                    boundary = re.search(r"[。！？!?\n]", pending)
+                    length = (
+                        min(boundary.end(), TTS_CHUNK_CHARS)
+                        if boundary
+                        else TTS_CHUNK_CHARS
+                    )
+                    if (
+                        not boundary
+                        and len(pending) < TTS_CHUNK_CHARS
+                        and event != "done"
+                    ):
+                        break
+                    if length == TTS_CHUNK_CHARS:
+                        # Prefer a phrase boundary over cutting a word at
+                        # the hard limit. Keep latency and payload bounded.
+                        pauses = list(re.finditer(r"[、，,；;\s]", pending[:length]))
+                        if pauses and pauses[-1].end() >= TTS_CHUNK_CHARS // 2:
+                            length = pauses[-1].end()
+                    chunk, pending = pending[:length], pending[length:]
+                    emitted += chunk
+                    if chunk.strip():
+                        yield chunk.strip()
+        if not finished:
+            raise RuntimeError("conversation ended without a reply")
 
     def reply(self, text):
         return "".join(self.reply_chunks(text))
@@ -207,6 +389,10 @@ class Conversation:
         self.timings = {}
         self.transcript = ""
         self.reply_text = ""
+        self.pet_url = None
+        self.next_pet_refresh = 0
+        self.pet_fetch = None
+        self.pet_waiting = False
 
     def call(self, action, **payload):
         return self.output.request(action, {"owner": self.owner, **payload})
@@ -227,6 +413,49 @@ class Conversation:
         self.thread = threading.Thread(target=self._monitor, daemon=True)
         self.thread.start()
 
+    def _refresh_pet(self):
+        if self.pet_fetch is None:
+            now = time.monotonic()
+            if now < self.next_pet_refresh:
+                return
+            self.next_pet_refresh = now + PET_REFRESH_SECONDS
+            result = queue.SimpleQueue()
+            self.pet_fetch = result
+            previous_url = self.pet_url
+
+            def fetch():
+                try:
+                    result.put(workspace_pet_update(self.services, previous_url))
+                except (HTTPException, OSError, ValueError):
+                    result.put(None)
+
+            threading.Thread(target=fetch, daemon=True).start()
+            return
+        try:
+            update = self.pet_fetch.get_nowait()
+        except queue.Empty:
+            return
+        self.pet_fetch = None
+        if update is None:
+            logging.getLogger(__name__).warning("StopWatch workspace pet lookup failed")
+            if not self.pet_waiting:
+                return
+            update = (None, None)
+        try:
+            url, frames = update
+            if frames:
+                self.transport.request(f"PETIMG:{len(frames)}", frames)
+            elif self.pet_waiting or (
+                self.pet_url is not None and (url is None or frames == b"")
+            ):
+                self.transport.request("PET_CLEAR")
+            self.pet_url = url
+            self.pet_waiting = False
+        except (OSError, ValueError, RuntimeError):
+            logging.getLogger(__name__).warning(
+                "StopWatch workspace pet refresh failed"
+            )
+
     def _monitor(self):
         while not self.closed.wait(POLL_SECONDS):
             try:
@@ -245,10 +474,21 @@ class Conversation:
                     self.caption_supported = bool(status.get("caption"))
                     self.caption_index_supported = bool(status.get("caption_index"))
                     self.transport.request("MIC_CANCEL")
+                    if status.get("workspace_pets") is True:
+                        self.pet_waiting = status.get("workspace_pet_wait") is True
+                        self.transport.request(
+                            "PET_WAIT" if self.pet_waiting else "PET_CLEAR"
+                        )
+                        self.pet_url = None
+                        self.next_pet_refresh = 0
+                        self.pet_fetch = None
+                        self._refresh_pet()
                     self.call(
                         "images",
                         **self.services.face_images(),
                     )
+                    if "new_conversation_pending" in status:
+                        self.transport.request("CONVERSATION_NEW:enable")
                     self.transport.request("MIC_BUTTON:on")
                     self.generation = self.transport.generation
                     self.state = "idle"
@@ -275,10 +515,18 @@ class Conversation:
                     self.cancelled.set()
                     self.call("stop")
                 status = self.transport.request("STATUS")
+                if status.get("new_conversation_pending") is True and not self.busy:
+                    # Apply the reset before claiming a recording, even when both
+                    # arrive in the same STATUS response.
+                    self.services.reset_session()
+                    self.transport.request("CONVERSATION_NEW:ack")
+                    self.error = None
                 if status.get("mic_recording"):
                     self.state = "recording"
                 elif not self.busy and not status.get("mic_ready"):
                     self.state = "error" if self.error else "idle"
+                    if status.get("workspace_pets") is True:
+                        self._refresh_pet()
                 if status.get("mic_ready") and not self.busy:
                     self.busy = True
                     self.cancelled.clear()
@@ -412,10 +660,15 @@ class Conversation:
                 except queue.Full:
                     pass
 
+        def check_active():
+            self.active()
+            if stopped.is_set():
+                raise RuntimeError("conversation cancelled")
+
         def prepare():
             chunks = None
             try:
-                chunks = self.services.reply_chunks(prompt)
+                chunks = self.services.reply_chunks(prompt, check_active=check_active)
                 while not stopped.is_set():
                     self.active()
                     stage = time.monotonic()
