@@ -3,11 +3,10 @@
 M5Stack StopWatchのマイク・画面・スピーカーで会話する[xangi](https://github.com/karaage0703/xangi)の拡張機能です。キャラの切替や、USB・Tailscale経由の接続に対応します。
 
 <p>
-  <img src="docs/images/avatar.png" width="280" alt="標準アバターと電池・充電表示">
-  <img src="docs/images/usage-water.png" width="280" alt="AI利用量を水面と目安線で表示">
+  <img src="docs/images/xangi-stopwatch-cover.png" width="640" alt="丸型のStopWatchで音声会話するイラスト">
 </p>
 
-描画コードから生成した画面イメージです。詳しい表示・操作は[使い方](docs/usage.md)をご覧ください。
+操作画面の例は[使い方の画面プレビュー](docs/usage.md#画面プレビュー)をご覧ください。
 
 ## はじめに
 
